@@ -164,6 +164,24 @@ if (Test-Path -LiteralPath $AuthScript) {
     Write-Log "auth: no auth.ps1, skipped"
 }
 
+# 2b. 上报局域网地址与 MAC（供 Mac 发 WoL）
+try {
+    $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+              Where-Object { $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' } |
+              Select-Object -First 1).IPAddress
+    $macAddr = (Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+                Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).MacAddress
+    if ($lanIp -and $macAddr) {
+        $body = @{ host = $env:COMPUTERNAME; lan_ip = $lanIp; mac = $macAddr; ts = (Get-Date -Format o) } | ConvertTo-Json -Compress
+        Invoke-RestMethod -Uri 'http://100.125.133.85:8123/report' -Method Post -Body $body -ContentType 'application/json' -TimeoutSec 10 | Out-Null
+        Write-Log "report lan_ip=$lanIp mac=$macAddr"
+    } else {
+        Write-Log "report skipped: missing lan ip or mac"
+    }
+} catch {
+    Write-Log ("report failed: " + $_.Exception.Message)
+}
+
 Start-Sleep -Seconds 5
 
 # 3. 可选监听窗口：默认 0 = 认证完直接睡。设 HERMES_HOLD_MINUTES 才有窗口。
