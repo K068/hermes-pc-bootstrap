@@ -1,0 +1,222 @@
+﻿
+<#
+.SYNOPSIS
+    Hermes PC 一键部署：ssh 服务、开机自启、休眠/睡眠计划、电源策略。
+.DESCRIPTION
+    在 PC 上以管理员身份运行。会创建 C:\ProgramData\Hermes\ 下的常驻脚本与两个计划任务。
+    认证脚本请放到 C:\ProgramData\Hermes\auth.ps1（没有就跳过）。
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File deploy_pc.ps1
+#>
+[CmdletBinding()]
+param(
+    [int]$HoldMinutes = 15,
+    [string]$HibernateAt = '22:50',
+    [int]$SleepAfterMinutes = 20
+)
+
+$ErrorActionPreference = 'Stop'
+trap {
+    Write-Host ""
+    Write-Host ("[FAILED] " + $_.Exception.Message) -ForegroundColor Red
+    Write-Host ("          at line " + $_.InvocationInfo.ScriptLineNumber) -ForegroundColor DarkGray
+    Read-Host "按回车关闭"
+    exit 1
+}
+
+$Root = 'C:\ProgramData\Hermes'
+$BootScript = Join-Path $Root 'pc_boot.ps1'
+
+function Write-Step([string]$Text) { Write-Host ("[*] " + $Text) -ForegroundColor Cyan }
+function Write-Ok([string]$Text)   { Write-Host ("    OK  " + $Text) -ForegroundColor Green }
+function Write-Warn([string]$Text) { Write-Host ("    !!  " + $Text) -ForegroundColor Yellow }
+
+# ---------- 1. 提权 ----------
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host "需要管理员权限，正在重新启动..." -ForegroundColor Yellow
+    $argsLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -HoldMinutes $HoldMinutes -HibernateAt $HibernateAt -SleepAfterMinutes $SleepAfterMinutes"
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $argsLine -Verb RunAs
+    exit 0
+}
+
+Write-Host ""
+Write-Host "===== Hermes PC 一键部署 =====" -ForegroundColor White
+Write-Host ""
+
+# ---------- 2. 目录 ----------
+Write-Step "创建目录 $Root"
+New-Item -ItemType Directory -Path $Root -Force | Out-Null
+Write-Ok $Root
+
+# ---------- 3. 开启休眠 ----------
+Write-Step "开启休眠（powercfg /h on）"
+& powercfg.exe /h on
+if ($LASTEXITCODE -ne 0) { Write-Warn "powercfg /h on 返回 $LASTEXITCODE（可能已被组策略接管）" }
+$hiber = (& powercfg.exe /a) -join "`n"
+if ($hiber -match '休眠|Hibernate') { Write-Ok "休眠可用" } else { Write-Warn "休眠状态未确认，请手动执行 powercfg /a 查看" }
+
+# ---------- 4. OpenSSH Server ----------
+Write-Step "检查 OpenSSH Server"
+$sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+if (-not $sshd) {
+    $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction SilentlyContinue
+    if ($cap -and $cap.State -ne 'Installed') {
+        Write-Host "    安装 OpenSSH.Server ..."
+        Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+    }
+    $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+}
+if (-not $sshd) { throw "OpenSSH Server 安装失败" }
+Set-Service -Name sshd -StartupType Automatic
+if ($sshd.Status -ne 'Running') { Start-Service -Name sshd }
+Write-Ok ("sshd " + (Get-Service sshd).Status)
+
+# 防火墙放行 22（规则已存在则跳过）
+$fw = Get-NetFirewallRule -DisplayName 'Hermes SSH 22' -ErrorAction SilentlyContinue
+if (-not $fw) {
+    New-NetFirewallRule -DisplayName 'Hermes SSH 22' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow | Out-Null
+    Write-Ok "已添加防火墙规则 Hermes SSH 22"
+} else {
+    Write-Ok "防火墙规则已存在"
+}
+
+# ---------- 5. 写入常驻脚本 ----------
+Write-Step "写入 $BootScript"
+$bootContent = @'
+# Hermes PC 常驻脚本（由 deploy_pc.ps1 生成，开机自动运行）
+$ErrorActionPreference = 'Continue'
+$Root = 'C:\ProgramData\Hermes'
+$LogPath = Join-Path $Root 'boot.log'
+
+function Write-Log([string]$Message) {
+    $line = "{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+}
+
+function Get-IdleDecision {
+    if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { return 'user' }
+    $est = (Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue | Measure-Object).Count
+    if ($est -gt 0) { return 'active' }
+    return 'idle'
+}
+
+Write-Log "=== boot watcher start ==="
+
+# 1. 等网络（最多 5 分钟）
+$net = $false
+for ($i = 0; $i -lt 60; $i++) {
+    if (Test-Connection -ComputerName 223.5.5.5 -Count 1 -Quiet -ErrorAction SilentlyContinue) { $net = $true; break }
+    Start-Sleep -Seconds 5
+}
+Write-Log "network=$net"
+
+# 2. 跑校园网认证脚本（存在才跑）
+$AuthScript = Join-Path $Root 'auth.ps1'
+if (Test-Path -LiteralPath $AuthScript) {
+    try {
+        Write-Log "auth: start"
+        & $AuthScript *> (Join-Path $Root 'auth.log')
+        Write-Log "auth: exit=$LASTEXITCODE"
+    } catch {
+        Write-Log ("auth: failed " + $_.Exception.Message)
+    }
+} else {
+    Write-Log "auth: no auth.ps1, skipped"
+}
+
+Start-Sleep -Seconds 5
+
+# 3. 有人正在用这台机器就什么都不改
+if ((Get-IdleDecision) -eq 'user') {
+    Write-Log "user session present at start, leaving power policy alone"
+    exit 0
+}
+
+# 4. 保持唤醒窗口：默认 15 分钟，有活跃 SSH 连接就顺延 5 分钟
+$HoldMinutes = 15
+if ($env:HERMES_HOLD_MINUTES) { [int]::TryParse($env:HERMES_HOLD_MINUTES, [ref]$HoldMinutes) | Out-Null }
+
+& powercfg.exe /change standby-timeout-ac 0 | Out-Null
+$deadline = (Get-Date).AddMinutes($HoldMinutes)
+Write-Log "hold until $($deadline.ToString('HH:mm:ss'))"
+
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 30
+    $decision = Get-IdleDecision
+    if ($decision -eq 'user') {
+        Write-Log "user session appeared, restore policy and exit"
+        & powercfg.exe /change standby-timeout-ac 20 | Out-Null
+        exit 0
+    }
+    if ($decision -eq 'active') {
+        $deadline = (Get-Date).AddMinutes(5)
+        Write-Log "active ssh, extend to $($deadline.ToString('HH:mm:ss'))"
+    }
+}
+
+# 5. 没有任务，回睡
+Write-Log "idle, sleeping"
+& powercfg.exe /change standby-timeout-ac 20 | Out-Null
+& rundll32.exe powrprof.dll,SetSuspendState 0,1,0
+'@
+$utf8Bom = New-Object System.Text.UTF8Encoding($true)
+[System.IO.File]::WriteAllText($BootScript, $bootContent, $utf8Bom)
+Write-Ok ("pc_boot.ps1  " + (Get-Item $BootScript).Length + " bytes")
+
+# ---------- 6. 计划任务：开机运行 ----------
+Write-Step "注册计划任务 Hermes-PC-Boot（开机 30 秒后）"
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BootScript`"")
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$trigger.Delay = 'PT30S'
+$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+Register-ScheduledTask -TaskName 'Hermes-PC-Boot' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Write-Ok "Hermes-PC-Boot 已注册"
+
+# ---------- 7. 计划任务：夜间休眠 ----------
+Write-Step "注册计划任务 Hermes-PC-Night（每天 $HibernateAt 休眠）"
+$action2 = New-ScheduledTaskAction -Execute 'shutdown.exe' -Argument '/h'
+$trigger2 = New-ScheduledTaskTrigger -Daily -At $HibernateAt
+$settings2 = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun -StartWhenAvailable
+Register-ScheduledTask -TaskName 'Hermes-PC-Night' -Action $action2 -Trigger $trigger2 -Principal $principal -Settings $settings2 -Force | Out-Null
+Write-Ok "Hermes-PC-Night 已注册"
+
+# ---------- 8. 电源策略 ----------
+Write-Step "配置电源策略"
+& powercfg.exe /change standby-timeout-ac $SleepAfterMinutes
+& powercfg.exe /change hibernate-timeout-ac 0
+& powercfg.exe /change monitor-timeout-ac 10
+& powercfg.exe /change disk-timeout-ac 0
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -Value 0 -Type DWord
+Write-Ok ("待机 " + $SleepAfterMinutes + " 分钟 / 休眠关闭 / 显示器 10 分钟 / 快速启动已关闭")
+
+# 允许唤醒定时器（笔记本/部分主板需要）
+$sub = '2a737441-1930-4402-8d77-b2bebba308a3'
+$set = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
+& powercfg.exe /setacvalueindex SCHEME_CURRENT $sub $set 1 | Out-Null
+& powercfg.exe /setactive SCHEME_CURRENT | Out-Null
+Write-Ok "已允许唤醒定时器"
+
+# ---------- 9. 回读 ----------
+Write-Step "回读验证"
+Get-ScheduledTask -TaskName 'Hermes-PC-Boot','Hermes-PC-Night' |
+    Select-Object TaskName, State |
+    ForEach-Object { Write-Host ("    " + $_.TaskName + " = " + $_.State) }
+Write-Host ("    pc_boot.ps1 exists = " + (Test-Path -LiteralPath $BootScript)) -ForegroundColor Green
+Write-Host ("    auth.ps1 exists    = " + (Test-Path -LiteralPath (Join-Path $Root 'auth.ps1'))) -ForegroundColor Gray
+
+Write-Host ""
+Write-Host "===== 完成 =====" -ForegroundColor White
+Write-Host ""
+Write-Host "还需要你手动做两件事：" -ForegroundColor Yellow
+Write-Host "  1) 校园网认证脚本放到 C:\ProgramData\Hermes\auth.ps1（没有就跳过）"
+Write-Host "  2) 进 BIOS 改三项："
+Write-Host "     高级模式 > 高级 > 电源管理设置"
+Write-Host "       - 交流电源恢复后处理 = 开机"
+Write-Host "       - EUP 功能 = 禁用"
+Write-Host "     启动 > 快速启动 = 禁用"
+Write-Host ""
+Write-Host "日志：C:\ProgramData\Hermes\boot.log" -ForegroundColor DarkGray
+Write-Host ""
+Read-Host "按回车关闭"
