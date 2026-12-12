@@ -10,7 +10,7 @@
 #>
 [CmdletBinding()]
 param(
-    [int]$HoldMinutes = 15,
+    [int]$HoldMinutes = 0,
     [string]$HibernateAt = '22:50',
     [int]$SleepAfterMinutes = 20
 )
@@ -85,6 +85,7 @@ if (-not $fw) {
 Write-Step "写入 $BootScript"
 $bootContent = @'
 # Hermes PC 常驻脚本（由 deploy_pc.ps1 生成，开机自动运行）
+# 设计前提：PC 来电即开机，此时人不在这台机器前，所以认证完成后直接回睡。
 $ErrorActionPreference = 'Continue'
 $Root = 'C:\ProgramData\Hermes'
 $LogPath = Join-Path $Root 'boot.log'
@@ -94,11 +95,8 @@ function Write-Log([string]$Message) {
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
 }
 
-function Get-IdleDecision {
-    if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { return 'user' }
-    $est = (Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue | Measure-Object).Count
-    if ($est -gt 0) { return 'active' }
-    return 'idle'
+function Get-ActiveSshCount {
+    return (Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue | Measure-Object).Count
 }
 
 Write-Log "=== boot watcher start ==="
@@ -111,7 +109,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 Write-Log "network=$net"
 
-# 2. 跑校园网认证脚本（存在才跑）
+# 2. 校园网认证（存在才跑）
 $AuthScript = Join-Path $Root 'auth.ps1'
 if (Test-Path -LiteralPath $AuthScript) {
     try {
@@ -127,37 +125,39 @@ if (Test-Path -LiteralPath $AuthScript) {
 
 Start-Sleep -Seconds 5
 
-# 3. 有人正在用这台机器就什么都不改
-if ((Get-IdleDecision) -eq 'user') {
-    Write-Log "user session present at start, leaving power policy alone"
+# 3. 可选监听窗口：默认 0 = 认证完直接睡。设 HERMES_HOLD_MINUTES 才有窗口。
+$HoldMinutes = 0
+if ($env:HERMES_HOLD_MINUTES) { [int]::TryParse($env:HERMES_HOLD_MINUTES, [ref]$HoldMinutes) | Out-Null }
+
+if ($HoldMinutes -gt 0) {
+    & powercfg.exe /change standby-timeout-ac 0 | Out-Null
+    $deadline = (Get-Date).AddMinutes($HoldMinutes)
+    Write-Log "hold window until $($deadline.ToString('HH:mm:ss'))"
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 30
+        $est = Get-ActiveSshCount
+        if ($est -gt 0) {
+            $deadline = (Get-Date).AddMinutes(5)
+            Write-Log "active ssh=$est, extend to $($deadline.ToString('HH:mm:ss'))"
+        }
+    }
+    & powercfg.exe /change standby-timeout-ac 20 | Out-Null
+}
+
+# 4. 回睡前看一眼：万一这是用户自己按的开机键（人就在跟前），别把人家的屏幕睡掉
+#    来电自启时不会有 explorer，所以这一步只是 60 秒保险，不是监听窗口。
+Start-Sleep -Seconds 60
+if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {
+    Write-Log "user session present, skip sleep"
+    exit 0
+}
+if ((Get-ActiveSshCount) -gt 0) {
+    Write-Log "ssh session in flight, skip sleep (trigger sleep later via pc_ops)"
     exit 0
 }
 
-# 4. 保持唤醒窗口：默认 15 分钟，有活跃 SSH 连接就顺延 5 分钟
-$HoldMinutes = 15
-if ($env:HERMES_HOLD_MINUTES) { [int]::TryParse($env:HERMES_HOLD_MINUTES, [ref]$HoldMinutes) | Out-Null }
-
-& powercfg.exe /change standby-timeout-ac 0 | Out-Null
-$deadline = (Get-Date).AddMinutes($HoldMinutes)
-Write-Log "hold until $($deadline.ToString('HH:mm:ss'))"
-
-while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 30
-    $decision = Get-IdleDecision
-    if ($decision -eq 'user') {
-        Write-Log "user session appeared, restore policy and exit"
-        & powercfg.exe /change standby-timeout-ac 20 | Out-Null
-        exit 0
-    }
-    if ($decision -eq 'active') {
-        $deadline = (Get-Date).AddMinutes(5)
-        Write-Log "active ssh, extend to $($deadline.ToString('HH:mm:ss'))"
-    }
-}
-
-# 5. 没有任务，回睡
-Write-Log "idle, sleeping"
-& powercfg.exe /change standby-timeout-ac 20 | Out-Null
+# 5. 回睡
+Write-Log "sleeping"
 & rundll32.exe powrprof.dll,SetSuspendState 0,1,0
 '@
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)

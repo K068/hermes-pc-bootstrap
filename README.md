@@ -26,6 +26,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\deploy_pc.ps1
 4. 注册计划任务 `Hermes-PC-Boot`（开机 30 秒后）与 `Hermes-PC-Night`（每天 22:50 休眠）
 5. 配置电源策略：待机 20 分钟、关闭快速启动、允许唤醒定时器
 
+## 行为
+
+开机（来电自启）→ 等网络 → 跑认证 → **直接回睡**。不设监听窗口，省电优先。
+
+睡眠前有两道保险：用户已登录（explorer 在跑）→ 不睡；有 SSH 连接进行中 → 不睡。
+
+需要给远程留窗口时，注册计划任务时加环境变量 `HERMES_HOLD_MINUTES=10`，或在 `C:\ProgramData\Hermes\pc_boot.ps1` 里改默认值。
+
 ## 可选
 
 把校园网认证脚本放到 `C:\ProgramData\Hermes\auth.ps1`，开机时会自动执行。
