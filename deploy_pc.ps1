@@ -11,7 +11,6 @@
 [CmdletBinding()]
 param(
     [int]$HoldMinutes = 0,
-    [string]$HibernateAt = '22:50',
     [int]$SleepAfterMinutes = 20
 )
 
@@ -35,7 +34,7 @@ function Write-Warn([string]$Text) { Write-Host ("    !!  " + $Text) -Foreground
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     Write-Host "需要管理员权限，正在重新启动..." -ForegroundColor Yellow
-    $argsLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -HoldMinutes $HoldMinutes -HibernateAt $HibernateAt -SleepAfterMinutes $SleepAfterMinutes"
+    $argsLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -HoldMinutes $HoldMinutes -SleepAfterMinutes $SleepAfterMinutes"
     Start-Process -FilePath 'powershell.exe' -ArgumentList $argsLine -Verb RunAs
     exit 0
 }
@@ -198,14 +197,6 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName 'Hermes-PC-Boot' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 Write-Ok "Hermes-PC-Boot 已注册"
 
-# ---------- 7. 计划任务：夜间休眠 ----------
-Write-Step "注册计划任务 Hermes-PC-Night（每天 $HibernateAt 休眠）"
-$action2 = New-ScheduledTaskAction -Execute 'shutdown.exe' -Argument '/h'
-$trigger2 = New-ScheduledTaskTrigger -Daily -At $HibernateAt
-$settings2 = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun -StartWhenAvailable
-Register-ScheduledTask -TaskName 'Hermes-PC-Night' -Action $action2 -Trigger $trigger2 -Principal $principal -Settings $settings2 -Force | Out-Null
-Write-Ok "Hermes-PC-Night 已注册"
-
 # ---------- 8. 电源策略 ----------
 Write-Step "配置电源策略"
 & powercfg.exe /change standby-timeout-ac $SleepAfterMinutes
@@ -224,7 +215,7 @@ Write-Ok "已允许唤醒定时器"
 
 # ---------- 9. 回读 ----------
 Write-Step "回读验证"
-Get-ScheduledTask -TaskName 'Hermes-PC-Boot','Hermes-PC-Night' |
+Get-ScheduledTask -TaskName 'Hermes-PC-Boot' |
     Select-Object TaskName, State |
     ForEach-Object { Write-Host ("    " + $_.TaskName + " = " + $_.State) }
 Write-Host ("    pc_boot.ps1 exists = " + (Test-Path -LiteralPath $BootScript)) -ForegroundColor Green
