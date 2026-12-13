@@ -123,19 +123,24 @@ if (Test-Path -LiteralPath $AuthScript) {
     Write-Log "auth: no auth.ps1, skipped"
 }
 
-# 2b. 上报局域网地址与 MAC（供 Mac 发 WoL）
+# 2b. 上报所有网卡的地址与 MAC（供 Mac 发 WoL）
 try {
-    $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-              Where-Object { $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' } |
-              Select-Object -First 1).IPAddress
-    $macAddr = (Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-                Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).MacAddress
-    if ($lanIp -and $macAddr) {
-        $body = @{ host = $env:COMPUTERNAME; lan_ip = $lanIp; mac = $macAddr; ts = (Get-Date -Format o) } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Uri 'http://100.125.133.85:8123/report' -Method Post -Body $body -ContentType 'application/json' -TimeoutSec 10 | Out-Null
-        Write-Log "report lan_ip=$lanIp mac=$macAddr"
+    $nics = @()
+    Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+        ForEach-Object {
+            $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
+            if ($ad -and $ad.HardwareInterface) {
+                $nics += [pscustomobject]@{ name = $ad.Name; ip = $_.IPAddress; mac = $ad.MacAddress }
+            }
+        }
+    if ($nics.Count -gt 0) {
+        $body = @{ host = $env:COMPUTERNAME; nics = $nics; ts = (Get-Date -Format o) } | ConvertTo-Json -Compress -Depth 5
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri 'http://100.125.133.85:8123/report' -Method Post -Body $bytes -ContentType 'application/json' -TimeoutSec 10 | Out-Null
+        Write-Log ("report " + (($nics | ForEach-Object { $_.name + "=" + $_.ip }) -join ", "))
     } else {
-        Write-Log "report skipped: missing lan ip or mac"
+        Write-Log "report skipped: no ipv4"
     }
 } catch {
     Write-Log ("report failed: " + $_.Exception.Message)
