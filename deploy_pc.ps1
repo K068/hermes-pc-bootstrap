@@ -12,8 +12,7 @@
 param(
     [int]$HoldMinutes = 0,
     [string]$HibernateAt = '22:50',
-    [int]$SleepAfterMinutes = 20,
-    [int]$PollIntervalMinutes = 30
+    [int]$SleepAfterMinutes = 20
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,46 +83,6 @@ if (-not $fw) {
 
 # ---------- 5. 写入常驻脚本 ----------
 Write-Step "写入 $BootScript"
-$pollContent = @'
-# Hermes PC 周期微醒（每 30 分钟醒 2 分钟，供 hub 抓任务窗口）
-$ErrorActionPreference = 'Continue'
-$Root = 'C:\ProgramData\Hermes'
-$LogPath = Join-Path $Root 'poll.log'
-
-function Write-Log([string]$Message) {
-    Add-Content -LiteralPath $LogPath -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding UTF8
-}
-
-function Get-ActiveSshCount {
-    return (Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue | Measure-Object).Count
-}
-
-# 用户正在用这台机器：什么都不做
-if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { exit 0 }
-
-# 没网就补认证
-if (-not (Test-Connection -ComputerName 223.5.5.5 -Count 1 -Quiet -ErrorAction SilentlyContinue)) {
-    $AuthScript = Join-Path $Root 'auth.ps1'
-    if (Test-Path -LiteralPath $AuthScript) {
-        try { & $AuthScript *> (Join-Path $Root 'auth.log'); Write-Log "auth rerun exit=$LASTEXITCODE" }
-        catch { Write-Log ("auth failed: " + $_.Exception.Message) }
-    }
-}
-
-# 唤醒窗口：最多 20 分钟，连续 60 秒无 ssh 才走
-& powercfg.exe /change standby-timeout-ac 0 | Out-Null
-$start = Get-Date
-$idle = 0
-while (((Get-Date) - $start).TotalMinutes -lt 20) {
-    if ((Get-ActiveSshCount) -gt 0) { $idle = 0 } else { $idle += 30 }
-    if ($idle -ge 60) { break }
-    Start-Sleep -Seconds 30
-}
-& powercfg.exe /change standby-timeout-ac 20 | Out-Null
-Write-Log "window closed, sleeping"
-& rundll32.exe powrprof.dll,SetSuspendState 0,1,0
-'@
-
 $bootContent = @'
 # Hermes PC 常驻脚本（由 deploy_pc.ps1 生成，开机自动运行）
 # 设计前提：PC 来电即开机，此时人不在这台机器前，所以认证完成后直接回睡。
@@ -223,9 +182,6 @@ $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 [System.IO.File]::WriteAllText($BootScript, $bootContent, $utf8Bom)
 Write-Ok ("pc_boot.ps1  " + (Get-Item $BootScript).Length + " bytes")
 
-$PollScript = Join-Path $Root 'pc_poll.ps1'
-[System.IO.File]::WriteAllText($PollScript, $pollContent, $utf8Bom)
-Write-Ok ("pc_poll.ps1  " + (Get-Item $PollScript).Length + " bytes")
 
 # ---------- 6. 计划任务：开机运行 ----------
 Write-Step "注册计划任务 Hermes-PC-Boot（开机 30 秒后）"
@@ -245,14 +201,6 @@ $settings2 = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGo
 Register-ScheduledTask -TaskName 'Hermes-PC-Night' -Action $action2 -Trigger $trigger2 -Principal $principal -Settings $settings2 -Force | Out-Null
 Write-Ok "Hermes-PC-Night 已注册"
 
-# ---------- 7b. 计划任务：周期微醒 ----------
-Write-Step "注册计划任务 Hermes-PC-Poll（每 $PollIntervalMinutes 分钟唤醒一次）"
-$action3 = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PollScript`"")
-$trigger3 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $PollIntervalMinutes) -RepetitionDuration (New-TimeSpan -Days 3650)
-$settings3 = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
-Register-ScheduledTask -TaskName 'Hermes-PC-Poll' -Action $action3 -Trigger $trigger3 -Principal $principal -Settings $settings3 -Force | Out-Null
-Write-Ok "Hermes-PC-Poll 已注册"
-
 # ---------- 8. 电源策略 ----------
 Write-Step "配置电源策略"
 & powercfg.exe /change standby-timeout-ac $SleepAfterMinutes
@@ -271,7 +219,7 @@ Write-Ok "已允许唤醒定时器"
 
 # ---------- 9. 回读 ----------
 Write-Step "回读验证"
-Get-ScheduledTask -TaskName 'Hermes-PC-Boot','Hermes-PC-Night','Hermes-PC-Poll' |
+Get-ScheduledTask -TaskName 'Hermes-PC-Boot','Hermes-PC-Night' |
     Select-Object TaskName, State |
     ForEach-Object { Write-Host ("    " + $_.TaskName + " = " + $_.State) }
 Write-Host ("    pc_boot.ps1 exists = " + (Test-Path -LiteralPath $BootScript)) -ForegroundColor Green
